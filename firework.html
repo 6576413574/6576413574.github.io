@@ -1,0 +1,421 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>跨年烟花 </title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;
+    background:radial-gradient(circle at 50% 100%,#14264a 0%,#070c1a 55%,#04070f 100%)}
+  canvas{display:block}
+  #hint{position:fixed;left:50%;bottom:36px;transform:translateX(-50%);
+    font:13px/1.6 system-ui,"PingFang SC","Microsoft YaHei",sans-serif;
+    letter-spacing:.1em;white-space:nowrap;color:rgba(210,225,255,.55);
+    pointer-events:none;transition:color .4s}
+  #hint.on{color:rgba(255,222,160,.85)}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hint">点击屏幕或按空格：放出文字烟花（空格同时开始钢琴曲）</div>
+<script>
+const cvs  = document.getElementById('c');
+const ctx  = cvs.getContext('2d');
+const hint = document.getElementById('hint');
+const rand = (a, b) => a + Math.random() * (b - a);
+let W, H;
+
+function resize() {
+  W = cvs.width  = innerWidth;
+  H = cvs.height = innerHeight;
+}
+resize();
+addEventListener('resize', resize);
+
+const rockets = [];
+const parts   = [];
+
+/* ============================================================
+   音乐：内置的轻柔钢琴循环曲（无需任何音频文件）
+   和弦进行 C - G/B - Am - Em/G - F - C/E - Dm7 - G
+   ============================================================ */
+let actx = null, master = null, busDry = null, reverb = null, wetGain = null;
+let playing = false, timer = null;
+let nextTime = 0, barIdx = 0, step = 0;
+
+const BPM  = 66;
+const BEAT = 60 / BPM;
+
+function noteFreq(name) {
+  const m = /^([A-G])(#|b)?(\d)$/.exec(name);
+  const base = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
+  let semi = base[m[1]];
+  if (m[2] === '#') semi++;
+  if (m[2] === 'b') semi--;
+  const midi = (parseInt(m[3]) + 1) * 12 + semi;
+  return 440 * Math.pow(2, (midi - 69) / 12);
+}
+
+const PROG = [
+  { bass: 'C2', notes: ['C4', 'E4', 'G4', 'C5'] },
+  { bass: 'G2', notes: ['B3', 'D4', 'G4', 'B4'] },
+  { bass: 'A2', notes: ['A3', 'C4', 'E4', 'A4'] },
+  { bass: 'G2', notes: ['G3', 'B3', 'E4', 'G4'] },
+  { bass: 'F2', notes: ['F3', 'A3', 'C4', 'F4'] },
+  { bass: 'E2', notes: ['G3', 'C4', 'E4', 'G4'] },
+  { bass: 'D2', notes: ['F3', 'A3', 'C4', 'D4'] },
+  { bass: 'G2', notes: ['G3', 'B3', 'D4', 'G4'] }
+];
+
+function makeReverb() {
+  const rate = actx.sampleRate;
+  const len  = Math.floor(rate * 2.8);
+  const buf  = actx.createBuffer(2, len, rate);
+  for (let ch = 0; ch < 2; ch++) {
+    const d = buf.getChannelData(ch);
+    for (let i = 0; i < len; i++) {
+      d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 3.2);
+    }
+  }
+  const c = actx.createConvolver();
+  c.buffer = buf;
+  return c;
+}
+
+function initAudio() {
+  if (actx) return;
+  actx = new (window.AudioContext || window.webkitAudioContext)();
+
+  master = actx.createGain();
+  master.gain.value = 0.0001;
+  master.connect(actx.destination);
+
+  busDry = actx.createGain();
+  busDry.connect(master);
+
+  reverb = makeReverb();
+  const wetLP = actx.createBiquadFilter();
+  wetLP.type = 'lowpass';
+  wetLP.frequency.value = 3200;
+
+  wetGain = actx.createGain();
+  wetGain.gain.value = 0.55;
+
+  reverb.connect(wetLP).connect(wetGain).connect(master);
+}
+
+function piano(f, t, dur, vol) {
+  const o1 = actx.createOscillator(), g1 = actx.createGain();
+  const o2 = actx.createOscillator(), g2 = actx.createGain();
+  const lp = actx.createBiquadFilter();
+
+  lp.type = 'lowpass';
+  lp.frequency.value = 2200;
+  lp.Q.value = 0.5;
+
+  o1.type = 'triangle'; o1.frequency.value = f;
+  o2.type = 'sine';     o2.frequency.value = f * 2;
+
+  g1.gain.setValueAtTime(0.0001, t);
+  g1.gain.exponentialRampToValueAtTime(vol, t + 0.012);
+  g1.gain.exponentialRampToValueAtTime(vol * 0.5, t + 0.25);
+  g1.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+
+  g2.gain.setValueAtTime(0.0001, t);
+  g2.gain.exponentialRampToValueAtTime(vol * 0.3, t + 0.008);
+  g2.gain.exponentialRampToValueAtTime(0.0001, t + dur * 0.45);
+
+  o1.connect(g1).connect(lp);
+  o2.connect(g2).connect(lp);
+  lp.connect(busDry);
+  lp.connect(reverb);
+
+  o1.start(t); o1.stop(t + dur + 0.05);
+  o2.start(t); o2.stop(t + dur + 0.05);
+}
+
+function schedule() {
+  if (nextTime < actx.currentTime - 0.5) nextTime = actx.currentTime + 0.05;
+
+  while (nextTime < actx.currentTime + 0.4) {
+    const bar = PROG[barIdx % PROG.length];
+
+    if (step === 0) piano(noteFreq(bar.bass), nextTime, 3.4, 0.17);
+
+    const n = bar.notes[step];
+    piano(noteFreq(n), nextTime, 1.9, 0.14);
+
+    if (step === 2) piano(noteFreq(n) * 2, nextTime, 1.6, 0.05);
+
+    nextTime += BEAT;
+    step++;
+    if (step >= 4) { step = 0; barIdx++; }
+  }
+}
+
+function startMusic() {
+  if (playing) return;
+
+  initAudio();
+  if (actx.state === 'suspended') actx.resume();
+
+  playing = true;
+  barIdx = 0;
+  step = 0;
+  nextTime = actx.currentTime + 0.2;
+
+  const t = actx.currentTime;
+  master.gain.cancelScheduledValues(t);
+  master.gain.setTargetAtTime(0.9, t, 0.5);
+
+  schedule();
+  timer = setInterval(schedule, 60);
+}
+
+/* ============================================================
+   烟花（纯视觉，无声音）
+   ============================================================ */
+function launch(x, y) {
+  const g  = 0.18;
+  const vy = -Math.sqrt(2 * g * Math.max(60, H - y));
+  rockets.push({ x: x, y: H, vx: 0, vy: vy, g: g, hue: rand(0, 360) });
+}
+
+function boom(x, y, hue) {
+  const n = 110;
+  const rainbow = Math.random() < 0.4;
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const v = 6.5 * Math.pow(Math.random(), 0.6);
+    parts.push({
+      x: x, y: y, px: x, py: y,
+      vx: Math.cos(a) * v,
+      vy: Math.sin(a) * v,
+      hue: rainbow ? (i / n) * 360 : hue + rand(-50, 50),
+      life: 1,
+      size: rand(1.3, 2.6)
+    });
+  }
+}
+
+/* ============================================================
+   文字烟花
+   点的大小由真实点距反推，任何窗口松紧一致
+   wRatio / hRatio 控制文字最多能占多少屏
+   ============================================================ */
+function textBoom(text, cx, cy, wRatio, hRatio) {
+  wRatio = wRatio || 0.84;
+  hRatio = hRatio || 0.62;
+
+  const off = document.createElement('canvas');
+  const o   = off.getContext('2d');
+  const fs  = 160;
+  const font = `900 ${fs}px "PingFang SC","Microsoft YaHei",sans-serif`;
+
+  o.font = font;
+  const tw = o.measureText(text).width;
+  const w  = Math.ceil(tw) + 40;
+  const h  = Math.ceil(fs * 1.4);
+  off.width  = w;
+  off.height = h;
+
+  o.font = font;
+  o.textAlign = 'center';
+  o.textBaseline = 'middle';
+  o.fillStyle = '#fff';
+  o.fillText(text, w / 2, h / 2);
+
+  const data = o.getImageData(0, 0, w, h).data;
+
+  const scale    = Math.min((W * wRatio) / tw, (H * hRatio) / h);
+  const stepSize = Math.max(2, Math.round(3.4 / scale));
+
+  // 文字整块的实际屏幕尺寸，用来把中心点拉回屏幕内
+  const halfW = (tw * scale) / 2;
+  const halfH = (h  * scale) / 2;
+  const margin = 12;
+  cx = Math.min(Math.max(cx, halfW + margin), Math.max(halfW + margin, W - halfW - margin));
+  cy = Math.min(Math.max(cy, halfH + margin), Math.max(halfH + margin, H - halfH - margin));
+
+  const pts = [];
+  for (let y = 0; y < h; y += stepSize) {
+    for (let x = 0; x < w; x += stepSize) {
+      if (data[(y * w + x) * 4 + 3] > 128) pts.push([x, y]);
+    }
+  }
+  if (!pts.length) return;
+
+  const total  = pts.length;
+  const maxPts = 4500;
+
+  if (total > maxPts) {
+    for (let i = total - 1; i > 0; i--) {
+      const j = (Math.random() * (i + 1)) | 0;
+      const t = pts[i]; pts[i] = pts[j]; pts[j] = t;
+    }
+    pts.length = maxPts;
+  }
+
+  const areaScreen = total * stepSize * stepSize * scale * scale;
+  const gap = Math.sqrt(areaScreen / pts.length);
+  const dotR = Math.max(1.8, gap * 0.95);
+
+  const baseHue = [45, 190, 320, 275, 160][(Math.random() * 5) | 0];
+
+  for (let i = 0; i < pts.length; i++) {
+    const x = pts[i][0], y = pts[i][1];
+    parts.push({
+      x: cx + rand(-8, 8), y: cy + rand(-8, 8),
+      px: cx, py: cy,
+      tx: cx + (x - w / 2) * scale,
+      ty: cy + (y - h / 2) * scale,
+      hue: baseHue + rand(-12, 12),
+      life: 1, age: 0,
+      size: dotR * rand(0.9, 1.08)
+    });
+  }
+}
+
+/* ============================================================
+   8 句轮播文字
+   ============================================================ */
+const WORDS = [
+  '线线姐姐2027年天天开心!',
+  '一定照顾好自己',
+  '不要太焦虑啦',
+  '所有困难总会过去',
+  '磨难之后将是光明',
+  '最后',
+  '遇见你是我的幸运',
+  'HAPPY NEW YEAR!'
+];
+let wordIdx = 0;
+
+function fadeOutText() {
+  for (let i = 0; i < parts.length; i++) {
+    if (parts[i].tx !== undefined && parts[i].age < 145) parts[i].age = 145;
+  }
+}
+
+// 统一放一次文字：换词、淡出旧字、更新底部提示
+function popWord(cx, cy, wRatio, hRatio) {
+  fadeOutText();
+  const i = wordIdx % WORDS.length;
+  textBoom(WORDS[i], cx, cy, wRatio, hRatio);
+  wordIdx++;
+
+  hint.textContent = playing
+    ? `♪ 第 ${i + 1}/${WORDS.length} 句 · 继续点击或按空格`
+    : `第 ${i + 1}/${WORDS.length} 句 · 按空格开始钢琴曲`;
+  hint.classList.add('on');
+}
+
+/* ============================================================
+   交互
+   ============================================================ */
+let lastClick = 0;
+
+// 点击：一朵普通烟花 + 在点击位置拼出文字
+addEventListener('pointerdown', e => {
+  launch(e.clientX, e.clientY);
+
+  const now = performance.now();
+  if (now - lastClick < 220) return;   // 连点节流，避免字被打断
+  lastClick = now;
+
+  popWord(e.clientX, e.clientY, 0.7, 0.5);
+});
+
+// 空格：第一次同时起音乐，之后只换文字
+addEventListener('keydown', e => {
+  if (e.code !== 'Space') return;
+  e.preventDefault();
+  if (e.repeat) return;
+
+  startMusic();                        // 内部 if (playing) return，只在第一次生效
+  popWord(W / 2, H * 0.42, 0.84, 0.62);
+});
+
+// 自动烟花：静音
+setInterval(() => {
+  launch(rand(W * 0.1, W * 0.9), rand(H * 0.1, H * 0.45));
+}, 900);
+
+/* ============================================================
+   主循环
+   ============================================================ */
+function loop() {
+  ctx.globalCompositeOperation = 'destination-out';
+  ctx.fillStyle = 'rgba(0,0,0,0.19)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.lineCap = 'round';
+
+  for (let i = rockets.length - 1; i >= 0; i--) {
+    const r = rockets[i];
+    r.vy += r.g;
+    r.y  += r.vy;
+    ctx.beginPath();
+    ctx.moveTo(r.x, r.y - r.vy);
+    ctx.lineTo(r.x, r.y + 0.1);
+    ctx.strokeStyle = `hsl(${r.hue | 0},100%,88%)`;
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    if (r.vy >= 0) {
+      boom(r.x, r.y, r.hue);
+      rockets.splice(i, 1);
+    }
+  }
+
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const p = parts[i];
+    p.px = p.x;
+    p.py = p.y;
+
+    if (p.tx !== undefined) {
+      p.x += (p.tx - p.x) * 0.2;
+      p.y += (p.ty - p.y) * 0.2;
+      if (Math.abs(p.tx - p.x) < 0.5 && Math.abs(p.ty - p.y) < 0.5) {
+        p.x = p.tx; p.y = p.ty;
+      }
+      p.age++;
+      p.life = p.age < 110 ? 1 : Math.max(0, 1 - (p.age - 110) / 60);
+    } else {
+      p.vx *= 0.975;
+      p.vy  = p.vy * 0.975 + 0.05;
+      p.x  += p.vx;
+      p.y  += p.vy;
+      p.life -= 0.011;
+    }
+
+    if (p.life <= 0) { parts.splice(i, 1); continue; }
+
+    const h = p.hue | 0;
+    ctx.beginPath();
+    ctx.moveTo(p.px, p.py);
+    ctx.lineTo(p.x + 0.1, p.y + 0.1);
+    ctx.lineWidth = p.size * 2.4;
+    ctx.strokeStyle = `hsla(${h},100%,55%,${p.life * 0.14})`;
+    ctx.stroke();
+    ctx.lineWidth = p.size;
+    ctx.strokeStyle = `hsla(${h},100%,80%,${p.life})`;
+    ctx.stroke();
+  }
+
+  // 超量时优先清理普通烟花粒子，绝不删文字粒子
+  if (parts.length > 6000) {
+    let need = parts.length - 6000;
+    for (let i = 0; i < parts.length && need > 0; ) {
+      if (parts[i].tx === undefined) { parts.splice(i, 1); need--; }
+      else i++;
+    }
+    if (need > 0) parts.splice(0, need);
+  }
+
+  requestAnimationFrame(loop);
+}
+loop();
+</script>
+</body>
+</html>
